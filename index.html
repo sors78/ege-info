@@ -68,10 +68,18 @@ button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .bad::after{box-shadow:0 0 26px 5px rgba(255,80,100,.7)}
 .good::after{box-shadow:0 0 26px 5px rgba(90,230,150,.65)}
 </style>
+<script>
+// The web bridge listens to message events. Accept only real messages from VK's parent frame.
+window.addEventListener("message",event=>{
+ const allowed=/^https:\/\/(?:(?:m|www)\.)?vk\.(?:com|ru)$/.test(event.origin);
+ if(window.parent!==window&&(!event.isTrusted||event.source!==window.parent||!allowed)){
+  event.stopImmediatePropagation();
+ }
+},true);
+</script>
 <script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"></script>
 </head><body><div id="app"></div>
 <script>
-try{vkBridge.send("VKWebAppInit")}catch(e){}
 const $=s=>document.querySelector(s);
 const NM={1:"Граф и таблица",2:"Таблица истинности",4:"Условие Фано",5:"Алгоритм с двоичной записью",6:"Черепаха (упр.)",7:"Объём изображения",8:"Количество слов",11:"Объём информации",12:"Машина Тьюринга",13:"Маска подсети",14:"Системы счисления",15:"Логика и отрезки",16:"Рекурсия (упр.)",17:"Пары в последовательности (упр.)",19:"Игра, Ваня за 1 ход (упр.)",20:"Игра, Петя за 2 хода (упр.)",21:"Игра, Ваня за 2 хода (упр.)",22:"Процессы",23:"Количество программ",24:"Строки (упр.)",25:"Маски чисел (упр.)",26:"Файлы: жадность и перебор (упр.)",27:"Подпоследовательности (упр., не как в ЕГЭ)"};
 const SN={6:"Упрощённая версия: в ЕГЭ фигуры сложнее (вложенные циклы, составные фигуры).",16:"Упрощённая версия: в ЕГЭ рекурсивная функция с очень большим N.",17:"Упрощённая версия: в ЕГЭ последовательность из 10 000 чисел лежит в файле.",19:"Упрощённая версия: в ЕГЭ чаще две кучи камней.",20:"Упрощённая версия: в ЕГЭ чаще две кучи камней.",21:"Упрощённая версия: в ЕГЭ чаще две кучи камней.",24:"Упрощённая версия: в ЕГЭ строка (~10⁶ символов) лежит в файле.",25:"Упрощённая версия: в ЕГЭ перебирается большой диапазон с помощью программы.",26:"Упрощённая версия: в ЕГЭ данные лежат в файле.",27:"Не соответствует ЕГЭ: в реальном задании 27 анализируют данные из файлов (кластеризация); здесь — подпоследовательности на малых данных."};
@@ -128,11 +136,289 @@ for(const [k,v] of Object.entries(S.t)){
  }
 }
 const sv=()=>{try{localStorage.setItem("ege1",JSON.stringify(S));return true}catch(e){console.warn("Не удалось сохранить статистику в LocalStorage",e);return false}};
-let timeMark=Date.now(),timeCarry=0;
-const flushTime=()=>{const now=Date.now(),elapsed=Math.max(0,now-timeMark)+timeCarry,whole=Math.floor(elapsed/1000);timeCarry=elapsed-whole*1000;if(whole){S.sec+=whole;sv()}timeMark=now};
+
+const emptyStats=()=>({t:{},sec:0,seen:{}});
+const counters=["a","e","hA","hE","nA","nE","fA","fE","rA","rE"];
+function countAnswer(state,t,v,ok,hinted){
+ const r=state.t[t] ||= Object.fromEntries(counters.map(f=>[f,0]));
+ const key=t+"_"+v,repeat=!!state.seen[key];
+ r.a++;r[hinted?"hA":"nA"]++;r[repeat?"rA":"fA"]++;
+ if(!ok){r.e++;r[hinted?"hE":"nE"]++;r[repeat?"rE":"fE"]++}
+ state.seen[key]=true;
+ return repeat;
+}
+
+const recordId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+const validId=id=>typeof id==="string"&&/^[a-f0-9]{32}$/.test(id);
+function validRecord(row){
+ if(!Array.isArray(row)||!validId(row[0])||!Number.isSafeInteger(row[1])||row[1]<0)return false;
+ if(row[2]==="reset")return row.length===4&&Array.isArray(row[3])&&row[3].length<=50&&row[3].every(validId);
+ if(row[2]==="time")return row.length===4&&Number.isSafeInteger(row[3])&&row[3]>0;
+ return row.length===6&&TY.includes(row[2])&&Number.isSafeInteger(row[3])&&typeof row[4]==="boolean"&&typeof row[5]==="boolean";
+}
+function activeProgress(records){
+ const removed=new Set();
+ for(const row of records.values())if(row[2]==="reset")for(const id of row[3])removed.add(id);
+ return [...records.values()].filter(row=>row[2]!=="reset"&&!removed.has(row[0]));
+}
+function summarizeProgress(records){
+ const state=emptyStats();
+ const active=activeProgress(records).sort((a,b)=>a[1]-b[1]||(a[0]<b[0]?-1:1));
+ for(const row of active){
+  if(row[2]==="time")state.sec+=row[3];
+  else countAnswer(state,...row.slice(2));
+ }
+ return state;
+}
+
+function makeJournal(owner,storage,send){
+ const prefix="ege2_"+owner+"_",outbox=prefix+"batch_";
+ const records=new Map(),confirmed=new Set(),verifiedKeys=new Set();
+ let localOK=true;
+ function save(key,value){
+  try{storage.setItem(key,value)}catch{localOK=false}
+ }
+ function drop(key){
+  try{storage.removeItem(key)}catch{localOK=false}
+ }
+ function localKeys(prefix){
+  try{return Object.keys(storage).filter(key=>key.startsWith(prefix))}catch{localOK=false;return []}
+ }
+ function parse(value){
+  try{return JSON.parse(value)}catch{return null}
+ }
+ function merge(rows){
+  for(const row of rows)records.set(row[0],row);
+ }
+ function load(){
+  for(const key of localKeys(prefix+"row_")){
+   const row=parse(storage.getItem(key));
+   if(validRecord(row))merge([row]);
+  }
+ }
+ function add(...data){
+  const row=[recordId(),Date.now(),...data];
+  merge([row]);
+  save(prefix+"row_"+row[0],JSON.stringify(row));
+ }
+ const chunk=(items,size)=>Array.from({length:Math.ceil(items.length/size)},(_,i)=>items.slice(i*size,(i+1)*size));
+ async function sync(checkOwner,display){
+  // Only apply a pull after checking that it came from the active account.
+  await checkOwner();
+  const listing=await send("VKWebAppStorageGetKeys",{count:1000,offset:0});
+  if(!Array.isArray(listing.keys))throw Error("storage keys");
+  const allKeys=new Set(listing.keys);
+  const keys=[...allKeys].filter(key=>typeof key==="string"&&key.startsWith(prefix)&&validId(key.slice(prefix.length))&&!verifiedKeys.has(key));
+  const pulled=[],readKeys=[];
+  for(const batch of chunk(keys,10)){
+   const remote=await send("VKWebAppStorageGet",{keys:batch});
+   if(!Array.isArray(remote.keys))throw Error("storage values");
+   const values=new Map(remote.keys.map(item=>[item.key,item.value]));
+   for(const key of batch){
+    const value=values.get(key);
+    if(value==="")continue;
+    const rows=parse(value);
+    if(!Array.isArray(rows)||!rows.length||!rows.every(validRecord))throw Error("invalid progress");
+    pulled.push(...rows);
+    readKeys.push(key);
+   }
+  }
+  await checkOwner();
+  for(const key of readKeys)verifiedKeys.add(key);
+  load();
+  for(const row of pulled){
+   if(!records.has(row[0]))save(prefix+"row_"+row[0],JSON.stringify(row));
+   confirmed.add(row[0]);
+  }
+  merge(pulled);
+  display();
+  const stages=new Map();
+  for(const key of localKeys(outbox)){
+   const id=key.slice(outbox.length),value=storage.getItem(key),rows=parse(value);
+   if(validId(id)&&Array.isArray(rows)&&rows.length&&rows.every(validRecord))stages.set(id,{rows,value});
+  }
+  const staged=new Set([...stages.values()].flatMap(({rows})=>rows.map(row=>row[0])));
+  let rows=[];
+  function stage(){
+   if(!rows.length)return;
+   const id=recordId(),value=JSON.stringify(rows);
+   save(outbox+id,value);
+   stages.set(id,{rows,value});
+   rows=[];
+  }
+  // Leave room below the value limit, including JSON serialization overhead.
+  for(const row of records.values()){
+   if(confirmed.has(row[0])||staged.has(row[0]))continue;
+   if(JSON.stringify([...rows,row]).length>2100)stage();
+   rows.push(row);
+  }
+  stage();
+  for(const [id,{rows,value}] of stages){
+   const key=prefix+id;
+   if(!rows.every(row=>confirmed.has(row[0]))){
+    if(allKeys.size>=1000&&!allKeys.has(key))return "full";
+    await checkOwner();
+    const saved=await send("VKWebAppStorageSet",{key,value});
+    if(saved.result!==true)throw Error("storage write");
+    const written=await send("VKWebAppStorageGet",{keys:[key]});
+    if(!written.keys?.some(item=>item.key===key&&item.value===value))throw Error("storage verification");
+    await checkOwner();
+    allKeys.add(key);
+    verifiedKeys.add(key);
+    for(const row of rows)confirmed.add(row[0]);
+   }
+   drop(outbox+id);
+  }
+  return "synced";
+ }
+ load();
+ return {records,add,sync,active:()=>activeProgress(records),localOK:()=>localOK};
+}
+
+const bridge=window.vkBridge;
+const embedded=window.parent!==window||!!bridge?.isWebView()||!!window.AndroidBridge||!!window.webkit?.messageHandlers?.VKWebAppClose;
+let journal=null, owner=null, syncBusy=false, syncTimer=null, guestUsed=false, progressChanged=false;
+let syncStatus=embedded?"Подключение к ВК…":"Результаты хранятся на этом устройстве";
+if(embedded){
+ S=emptyStats();
+ try{
+  const guest=JSON.parse(sessionStorage.getItem("ege2_unconfirmed"));
+  if(guest?.t&&guest.seen){S=guest;guestUsed=true}
+ }catch{}
+}
+function syncLabel(message=syncStatus){
+ syncStatus=message;
+ const label=$("#sync-status");
+ if(label)label.textContent=journal&&!journal.localOK()?message+" · Браузер не сохранил часть данных локально":message;
+}
+async function send(method,params){
+ let timer;
+ try{
+  return await Promise.race([bridge.send(method,params),new Promise((_,reject)=>{
+   timer=setTimeout(()=>reject(Error("VK timeout")),8000);
+  })]);
+ }finally{clearTimeout(timer)}
+}
+async function currentOwner(){
+ const {id}=await send("VKWebAppGetUserInfo");
+ if(!Number.isSafeInteger(id)||id<1)throw Error("VK account");
+ return id;
+}
+const changedAccount=Symbol();
+async function checkOwner(){
+ if(await currentOwner()!==owner)throw changedAccount;
+}
+function refreshStats(){
+ S=summarizeProgress(journal.records);
+ S.sec+=unsavedSeconds;
+ if($("#sync-status"))stats();
+}
+async function synchronize(){
+ if(!embedded||syncBusy)return;
+ syncBusy=true;
+ try{
+  if(!journal){
+   if(guestUsed){
+    syncLabel("Эта тренировка сохранена отдельно от ВК. Для синхронизации откройте приложение заново.");
+    return;
+   }
+   const init=await send("VKWebAppInit");
+   if(init.result!==true)throw Error("VK init");
+   const id=await currentOwner();
+   if(guestUsed){
+    syncLabel("Откройте приложение заново для подключения к ВК. Гостевые ответы доступны до закрытия этой вкладки.");
+    return;
+   }
+   owner=id;
+   journal=makeJournal(id,localStorage,send);
+   timeMark=Date.now();timeCarry=0;
+   refreshStats();
+  }
+  const current=journal;
+  progressChanged=false;
+  syncLabel("Проверяем прогресс в ВК…");
+  const result=await current.sync(checkOwner,refreshStats);
+  syncLabel(result==="full"?"Хранилище ВК заполнено. Новые результаты сохранены на этом устройстве.":progressChanged?"Новые результаты ожидают синхронизации":"Прогресс синхронизирован с ВК");
+ }catch(error){
+  if(error===changedAccount){
+   journal=null;owner=null;guestUsed=false;unsavedSeconds=0;S=emptyStats();
+   timeMark=Date.now();timeCarry=0;
+   menu();
+   syncLabel("Аккаунт ВК изменился. Подключаемся заново…");
+   queueSync(0);
+  }else{
+   syncLabel(journal?"ВК недоступен. Повторим синхронизацию при подключении.":"ВК недоступен. Результаты гостевой тренировки доступны в этой вкладке.");
+  }
+ }finally{
+  syncBusy=false;
+  if(progressChanged)queueSync();
+ }
+}
+function queueSync(delay=2500){
+ if(!embedded||syncTimer!==null)return;
+ syncTimer=setTimeout(()=>{syncTimer=null;void synchronize()},delay);
+}
+let timeMark=Date.now(),timeCarry=0,unsavedSeconds=0;
+function flushTime(force=false){
+ const now=Date.now(),elapsed=Math.max(0,now-timeMark)+timeCarry,whole=Math.floor(elapsed/1000);
+ timeMark=now;timeCarry=elapsed-whole*1000;
+ if(journal){
+  unsavedSeconds+=whole;
+  S.sec+=whole;
+  if(unsavedSeconds>=600||(force&&unsavedSeconds)){
+   journal.add("time",unsavedSeconds);
+   progressChanged=true;
+   unsavedSeconds=0;
+   queueSync();
+  }
+ }else if(!embedded&&whole){
+  S.sec+=whole;
+  sv();
+ }
+}
 setInterval(()=>{if(!document.hidden)flushTime();else timeMark=Date.now()},5000);
-document.addEventListener("visibilitychange",()=>{if(document.hidden)flushTime();else timeMark=Date.now()});
-window.addEventListener("pagehide",()=>{if(!document.hidden)flushTime()});
+document.addEventListener("visibilitychange",()=>{
+ if(document.hidden)flushTime(true);
+ else{timeMark=Date.now();queueSync(0)}
+});
+window.addEventListener("pagehide",()=>{if(!document.hidden)flushTime(true)});
+window.addEventListener("online",()=>queueSync(0));
+setInterval(()=>{if(!document.hidden)queueSync(0)},60000);
+function saveGuest(){
+ try{sessionStorage.setItem("ege2_unconfirmed",JSON.stringify(S))}
+ catch{syncLabel("Браузер не сохранил гостевые результаты")}
+}
+function recordAnswer(t,v,ok,hinted){
+ const repeat=countAnswer(S,t,v,ok,hinted);
+ if(journal){
+  flushTime(true);
+  journal.add(t,v,ok,hinted);
+  progressChanged=true;
+  syncLabel("Результат сохранён на устройстве · ожидает синхронизации");
+  queueSync();
+ }else if(!embedded)sv();
+ else{
+  guestUsed=true;
+  saveGuest();
+ }
+ return repeat;
+}
+function resetProgress(){
+ if(journal){
+  const ids=journal.active().map(row=>row[0]);
+  for(let i=0;i<ids.length;i+=50)journal.add("reset",ids.slice(i,i+50));
+  unsavedSeconds=0;
+  progressChanged=true;
+  S=emptyStats();
+  queueSync();
+ }else{
+  S=emptyStats();
+  if(embedded)saveGuest();else sv();
+ }
+ timeMark=Date.now();timeCarry=0;
+ stats();
+}
+
 
 let R;
 const mul=a=>()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
@@ -340,11 +626,9 @@ function conf(){const c=["#8b6dff","#a592ff","#8fe3b0","#ffd166","#ff8fa3"];for(
 function hint(){const b=$("#hn");Q.hinted=true;b.textContent=H[Q.cur.t]||"Попробуйте применить известный алгоритм и проверить промежуточные результаты.";b.style.display="block";b.classList.add("an")}
 
 function ans(){const field=$("#a");if(!Q||!field||!Q.cur)return;const k=Q.cur,u=field.value;if(!u.trim()||Q.h[Q.i]||Q.v!=Q.i)return;
-const ok=eq(u,k.a),r=S.t[k.t]=S.t[k.t]||{a:0,e:0,hA:0,hE:0,nA:0,nE:0,fA:0,fE:0,rA:0,rE:0};
-const key=k.t+"_"+k.v,repeat=!!S.seen[key],hinted=!!Q.hinted;
-r.a++;if(hinted)r.hA++;else r.nA++;if(repeat)r.rA++;else r.fA++;
-if(!ok){r.e++;if(hinted)r.hE++;else r.nE++;if(repeat)r.rE++;else r.fE++;Q.err++;Q.e[k.t]=(Q.e[k.t]||0)+1}
-S.seen[key]=true;sv();Q.st=ok?(Q.st||0)+1:0;Q.h[Q.i]={u:u.trim(),ok,hinted,repeat};
+const ok=eq(u,k.a),hinted=!!Q.hinted,repeat=recordAnswer(k.t,k.v,ok,hinted);
+if(!ok){Q.err++;Q.e[k.t]=(Q.e[k.t]||0)+1}
+Q.st=ok?(Q.st||0)+1:0;Q.h[Q.i]={u:u.trim(),ok,hinted,repeat};
 view(Q.i);$("#tc").classList.add(ok?"good":"bad")}
 
 function next(){if(Q.i>=Q.l.length-1||(Q.m=="exam"&&Q.err>2))return fin();Q.i++;show()}
@@ -368,17 +652,19 @@ const blk=(k,v)=>`<div style="padding:6px 0"><div class="mu">${k}</div><b>${v}</
 const pct=(a,e)=>a?Math.round((a-e)/a*100)+"%":"—";
 const stat=(label,a,e)=>`<div class="statline"><span>${label}</span><b>${a||0} / ${pct(a||0,e||0)}</b></div>`;
 const rows=TY.map(t=>{const r=S.t[t]||{},a=r.a||0,e=r.e||0;return`<div class="card"><div class="row"><b>№${t} · ${NM[t]}</b><b>${a?pct(a,e):"—"}</b></div><div class="mu">Попыток: ${a} · ошибок: ${e}</div><div class="bar"><i style="width:${a?rate(r):0}%"></i></div>${r.legacy?`<div class="mu" style="font-size:12px">Старые данные: разбивка по подсказкам и повторным попыткам до обновления не сохранялась.</div>`:`<div class="mu" style="font-size:12px;margin-top:6px">С подсказкой: ${r.hA||0} попыток, ${r.hE||0} ошибок (${pct(r.hA||0,r.hE||0)})<br>Без подсказки: ${r.nA||0} попыток, ${r.nE||0} ошибок (${pct(r.nA||0,r.nE||0)})<br>Первые попытки: ${r.fA||0}, ошибок ${r.fE||0} (${pct(r.fA||0,r.fE||0)})<br>Повторные: ${r.rA||0}, ошибок ${r.rE||0} (${pct(r.rA||0,r.rE||0)})</div>`}</div>`}).join("");
-h(`<button class="s" onclick="menu()">← Назад</button><h1>Статистика</h1><div class="mu">Результаты хранятся на этом устройстве</div><div class="card">`+
+h(`<button class="s" onclick="menu()">← Назад</button><h1>Статистика</h1><div class="mu" id="sync-status" role="status"></div>${embedded?`<div class="mu">Прежняя статистика без привязки к VK ID доступна при прямом открытии сайта в том же браузере.</div>`:""}<div class="card">`+
 blk("Всего попыток",tot)+blk("Ошибок",err)+blk("Доля верных ответов",pct(tot,err))+
 blk("Время в приложении",`${Math.floor(S.sec/3600)} ч ${Math.floor(S.sec%3600/60)} мин`)+
 blk("Наибольшая доля верных ответов (от 5 попыток)",ranked.length<2?"для сравнения нужно минимум 2 типа с 5 или более попытками":ranked[0][2]===ranked[ranked.length-1][2]?`У всех сравниваемых типов одинаково: ${high[2]}%`:`№${high[0]} · ${NM[high[0]]} — ${high[2]}%`)+
 blk("Наименьшая доля верных ответов (от 5 попыток)",ranked.length<2?"для сравнения нужно минимум 2 типа с 5 или более попытками":ranked[0][2]===ranked[ranked.length-1][2]?`У всех сравниваемых типов одинаково: ${low[2]}%`:`№${low[0]} · ${NM[low[0]]} — ${low[2]}%`)+
 `</div><h2>Результаты по типам</h2>${rows}<div class="card mu" style="font-size:12px">Процент верных ответов рассчитывается как доля правильных ответов от всех попыток. Сравнение сильных и слабых типов показывается, если не менее двух типов имеют по 5 или более попыток; при равном проценте учитывается объём выборки. Первая и повторная попытка определяются отдельно для каждого варианта задания. Старые данные сохранены, но не содержат сведений о подсказках и повторности. Повторность вариантов отслеживается только с момента обновления; первое решение после обновления может быть повторным по факту, но будет записано как первая учтённая попытка.</div>`+
-`<button onclick="ask('Стереть всю статистику?',()=>{S={t:{},sec:0,seen:{}};sv();stats()},'Стереть')">Сбросить статистику</button>`)
+`<button onclick="ask(journal?'Сбросить показанную статистику ВК на всех устройствах?':'Стереть всю статистику?',resetProgress,'Сбросить')">Сбросить статистику</button>`);
+syncLabel();
 }
 // Горизонтальные свайпы в области условия: влево — следующее решённое задание, вправо — предыдущее.
 let swipeStart=null;
 document.addEventListener("touchstart",e=>{if(!Q||!e.touches||e.touches.length!==1)return;const target=e.target;if(!target.closest("#tc"))return;swipeStart={x:e.touches[0].clientX,y:e.touches[0].clientY};},{passive:true});
 document.addEventListener("touchend",e=>{if(!swipeStart||!Q){swipeStart=null;return;}const t=e.changedTouches&&e.changedTouches[0];if(!t){swipeStart=null;return;}const dx=t.clientX-swipeStart.x,dy=t.clientY-swipeStart.y;swipeStart=null;if(Math.abs(dx)<65||Math.abs(dx)<Math.abs(dy)*1.25)return;if(dx<0){if(Q.h[Q.i]&&Q.i<Q.l.length-1)next();}else if(Q.i>0){view(Q.i-1);}},{passive:true});
 menu();
+queueSync(0);
 </script></body></html>
